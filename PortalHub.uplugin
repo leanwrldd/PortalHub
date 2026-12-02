@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "1.0.0",
+	"VersionName": "1.1.0",
 	"FriendlyName": "Portal Hub",
-	"Description": "One Main Portal can link to many Satellite Portals, and portals no longer need Singularity Cells. Every satellite linked to a main teleports to it. Walking into the main takes you to the satellite you picked last in its menu. Not yet tested in multiplayer or on dedicated servers.",
+	"Description": "One Main Portal can link to many Satellite Portals, and portals no longer need Singularity Cells. Walking into a main with several satellites opens a destination picker. Portal travel time is configurable in the mod settings (default 4x faster than vanilla).",
 	"Category": "Modding",
 	"CreatedBy": "leanwrldd",
 	"CreatedByURL": "https://github.com/leanwrldd/PortalHub",
@@ -29,6 +29,6 @@
 			"SemVersion": "^3.12.0"
 		}
 	],
-	"SemVersion": "1.0.0",
+	"SemVersion": "1.1.0",
 	"GameVersion": ">=491125"
 }

@@ -3,11 +3,25 @@
 #include "Buildables/FGBuildablePortal.h"
 #include "Buildables/FGBuildablePortalBase.h"
 #include "Buildables/FGBuildablePortalSatellite.h"
+#include "Curves/CurveFloat.h"
 #include "EngineUtils.h"
+#include "FGCharacterPlayer.h"
+#include "UObject/StrongObjectPtr.h"
 #include "HAL/PlatformTime.h"
 #include "Patching/NativeHookManager.h"
+#include "PortalHubRemoteCallObject.h"
+#include "Settings/FGUserSetting.h"
+#include "Settings/FGUserSettingLibrary.h"
+#include "UI/FGInteractWidget.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#else
+#include <dlfcn.h>
+#endif
 
 DEFINE_LOG_CATEGORY(LogPortalHub)
+
+float FPortalHubModule::TravelTimeScale = 0.25f;
 
 // How vanilla 1.2 portals work, read from the shipping game's disassembly (CL 520140-era DLL; the
 // SML project's FactoryGame .cpp files are empty stubs):
@@ -31,10 +45,104 @@ DEFINE_LOG_CATEGORY(LogPortalHub)
 //    the main's cached IsProducing and heat-up state. So a satellite pointing at a main that does
 //    not point back still powers up with it; it just needs its traversable flag mirrored.
 //  - AFGCharacterPlayer::StartPortal takes source and destination from its caller and does not
-//    check that the link is mutual.
+//    check that the link is mutual. Its only caller in the DLL is its Blueprint exec thunk, so the
+//    portal Blueprint's "player walked in" path is the only way a trip starts.
 
 namespace
 {
+	// StartPortal is protected and AFGCharacterPlayer is final, so neither SUBSCRIBE_METHOD nor the
+	// subclass trick can name it, and an AccessTransformers friend on FGCharacterPlayer.h would
+	// recompile much of FactoryGame. Hook its exported address instead (the HypertubeAnywhere
+	// pattern). A member function on x64 is a plain function taking `this` first.
+	using FStartPortalFn = void (*)(AFGCharacterPlayer*, AFGBuildablePortalBase*, AFGBuildablePortalBase*);
+
+	/** The unhooked StartPortal; set once the hook is installed. */
+	FStartPortalFn GOriginalStartPortal = nullptr;
+
+	/** StartPortal refuses a trip for this long after the player last came out of a portal (1.0 in the DLL). */
+	constexpr double ExitCooldownSeconds = 1.0;
+
+	/**
+	 * StartPortal's own first checks (disassembly, 1.2): it returns at once while a trip is under way
+	 * (mPortalData.Valid, +0x16f0), within a second of the last exit (World->TimeSeconds -
+	 * mPortalData.PortalExitWorldTime, +0x17c4) or when the player is not alive and well. Coming out of a main
+	 * leaves the player in its trigger box, and the Blueprint calls StartPortal again; the picker must not open
+	 * then, nor in the middle of a trip, where opening a UI breaks the arrival and can leave the player stuck.
+	 */
+	bool VanillaWouldStartTrip(const AFGCharacterPlayer* player)
+	{
+		if (player == nullptr || player->IsInPortal() || !player->IsAliveAndWell())
+			return false;
+		const UWorld* world = player->GetWorld();
+		return world == nullptr || world->GetTimeSeconds() - player->GetPortalData().PortalExitWorldTime >= ExitCooldownSeconds;
+	}
+
+	void StartPortalHook(AFGCharacterPlayer* player, AFGBuildablePortalBase* source, AFGBuildablePortalBase* destination)
+	{
+		// Vanilla refuses these itself; let it, without the picker or the travel time swap getting involved.
+		if (!VanillaWouldStartTrip(player))
+		{
+			GOriginalStartPortal(player, source, destination);
+			return;
+		}
+		if (UPortalHubRemoteCallObject::InterceptTeleport(player, source))
+			return;
+		FPortalHubModule::StartTrip(player, source, destination);
+	}
+
+	struct FScaledCurve
+	{
+		float Scale = 1.0f;
+		TStrongObjectPtr<UCurveFloat> Curve;
+	};
+
+	/** Scaled copies of the portals' travel time curves (all portals share one asset in vanilla). */
+	TMap<TWeakObjectPtr<UCurveFloat>, FScaledCurve> GScaledCurves;
+
+	/** A transient copy of `original` with every value multiplied by `scale`, made once per curve and scale. */
+	UCurveFloat* GetScaledCurve(UCurveFloat* original, float scale)
+	{
+		FScaledCurve& entry = GScaledCurves.FindOrAdd(original);
+		if (entry.Curve.IsValid() && entry.Scale == scale)
+			return entry.Curve.Get();
+
+		UCurveFloat* scaled = DuplicateObject<UCurveFloat>(original, GetTransientPackage());
+		for (FRichCurveKey& key : scaled->FloatCurve.Keys)
+		{
+			key.Value *= scale;
+			key.ArriveTangent *= scale;
+			key.LeaveTangent *= scale;
+		}
+		if (scaled->FloatCurve.DefaultValue != MAX_flt)
+			scaled->FloatCurve.DefaultValue *= scale;
+
+		entry.Scale = scale;
+		entry.Curve.Reset(scaled);
+		UE_LOG(LogPortalHub, Log, TEXT("Travel time curve %s at %.0f%%: 1 km %.2fs -> %.2fs, 5 km %.2fs -> %.2fs"),
+			*original->GetName(), scale * 100.0f, original->GetFloatValue(1.0f), scaled->GetFloatValue(1.0f),
+			original->GetFloatValue(5.0f), scaled->GetFloatValue(5.0f));
+		return scaled;
+	}
+
+	/** StartPortal in whichever module holds AFGCharacterPlayer's vtable (Steam, EGS or server build). */
+	void* FindStartPortal()
+	{
+		const void* vtable = *reinterpret_cast<void* const*>(GetDefault<AFGCharacterPlayer>());
+#if PLATFORM_WINDOWS
+		HMODULE gameModule = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			static_cast<LPCWSTR>(vtable), &gameModule))
+		{
+			return nullptr;
+		}
+		return reinterpret_cast<void*>(GetProcAddress(gameModule, "?StartPortal@AFGCharacterPlayer@@IEAAXPEAVAFGBuildablePortalBase@@0@Z"));
+#else
+		Dl_info info;
+		void* gameModule = dladdr(vtable, &info) != 0 ? dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD) : nullptr;
+		return gameModule != nullptr ? dlsym(gameModule, "_ZN18AFGCharacterPlayer11StartPortalEP22AFGBuildablePortalBaseS1_") : nullptr;
+#endif
+	}
+
 	/** The menu's unlink-then-link must land within this many seconds to count as a switch. */
 	constexpr double SwitchWindowSeconds = 0.5;
 
@@ -59,6 +167,7 @@ void FPortalHubModule::StartupModule()
 #if !WITH_EDITOR
 	HookFuel();
 	HookLinking();
+	HookTeleport();
 	UE_LOG(LogPortalHub, Log, TEXT("Hooks registered."));
 #endif
 }
@@ -81,6 +190,35 @@ void FPortalHubModule::HookFuel()
 		{
 			portal->mCachedHasEnoughFuelForProduce = true;
 		});
+
+	// The portal menu (BPW_Portal, read from the game's cooked asset) shows its "no fuel" warning when
+	// GetFuelInventory()->IsEmpty() and the US_NoFuelCost user setting is off. With the setting on it
+	// shows NoFuelCheatLabel ('"No Fuel" Setting Active') instead, which is what this mod does for
+	// portals. The Blueprint call passes the widget as worldContext, so answer "on" for that one
+	// caller only; gameplay reads AFGGameState::mCheatNoFuel directly and never comes through here.
+	// Runs on clients too, where the menu is drawn.
+	SUBSCRIBE_METHOD(UFGUserSettingLibrary::GetBoolValue,
+		[](auto& scope, TScriptInterface<IFGOptionInterface> optionInterface, UFGUserSetting* setting, bool& out_displayValue, UObject* worldContext)
+		{
+			if (IsMainPortalMenuAskingForNoFuel(setting, worldContext))
+			{
+				out_displayValue = true;
+				scope.Override(true);
+			}
+		});
+}
+
+bool FPortalHubModule::IsMainPortalMenuAskingForNoFuel(const UFGUserSetting* setting, const UObject* worldContext)
+{
+	if (setting == nullptr || worldContext == nullptr || setting->StrId != GAME_RULE_NO_FUEL_COST)
+		return false;
+
+	const UFGInteractWidget* widget = Cast<UFGInteractWidget>(worldContext);
+	if (widget == nullptr || !widget->GetClass()->GetName().StartsWith(TEXT("BPW_Portal")))
+		return false;
+
+	// Satellites share the menu but burn no fuel; leave theirs as vanilla.
+	return Cast<AFGBuildablePortal>(widget->mInteractObject.Get()) != nullptr;
 }
 
 void FPortalHubModule::HookLinking()
@@ -112,6 +250,60 @@ void FPortalHubModule::HookLinking()
 		{
 			FixCandidates(self, candidates);
 		});
+}
+
+void FPortalHubModule::HookTeleport()
+{
+	void* target = FindStartPortal();
+	if (target == nullptr)
+	{
+		UE_LOG(LogPortalHub, Error, TEXT("AFGCharacterPlayer::StartPortal not found; no destination picker, mains use their default exit"));
+		return;
+	}
+
+	FNativeHookManagerInternal::RegisterHookFunction(TEXT("AFGCharacterPlayer::StartPortal"),
+		target, nullptr, 0, reinterpret_cast<void*>(&StartPortalHook), reinterpret_cast<void**>(&GOriginalStartPortal));
+	UE_LOG(LogPortalHub, Log, TEXT("Hooked AFGCharacterPlayer::StartPortal at %p"), target);
+}
+
+void FPortalHubModule::StartTrip(AFGCharacterPlayer* player, AFGBuildablePortalBase* source, AFGBuildablePortalBase* destination)
+{
+	// StartPortal reads the SOURCE portal's mPortalTravelTimeOverDistance at the trip distance (km) for the
+	// minimum trip time, caps it at mMaxPortalTravelTime (left alone: the cap gives the destination time to
+	// stream in) and multicasts the result. Only the server computes it, so swapping in a scaled curve for the
+	// length of the call reaches every client.
+	UCurveFloat* original = source != nullptr ? source->mPortalTravelTimeOverDistance.Get() : nullptr;
+	UCurveFloat* scaled = original != nullptr && TravelTimeScale < 0.999f ? GetScaledCurve(original, TravelTimeScale) : nullptr;
+	if (scaled != nullptr)
+		source->mPortalTravelTimeOverDistance = scaled;
+
+	GOriginalStartPortal(player, source, destination);
+
+	if (scaled != nullptr)
+		source->mPortalTravelTimeOverDistance = original;
+}
+
+void FPortalHubModule::TeleportPlayer(AFGCharacterPlayer* player, AFGBuildablePortal* main, AFGBuildablePortalSatellite* satellite)
+{
+	if (GOriginalStartPortal != nullptr)
+	{
+		StartTrip(player, main, satellite);
+		return;
+	}
+
+	// No hook installed (the picker can't have opened then, but stay safe): the UFUNCTION by reflection.
+	struct FStartPortalParams
+	{
+		AFGBuildablePortalBase* SourcePortal;
+		AFGBuildablePortalBase* DestPortal;
+	} params{main, satellite};
+	if (UFunction* fn = player->FindFunction(TEXT("StartPortal")); fn != nullptr && fn->ParmsSize == sizeof(params))
+		player->ProcessEvent(fn, &params);
+}
+
+void FPortalHubModule::GetLinkedSatellites(AFGBuildablePortal* main, TArray<AFGBuildablePortalSatellite*>& out)
+{
+	GetSatellites(main, out, nullptr);
 }
 
 bool FPortalHubModule::HandleMakeLink(AFGBuildablePortalBase* self, AFGBuildablePortalBase* other)

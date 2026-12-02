@@ -10,6 +10,7 @@ public class PortalHub : ModuleRules
 		PublicDependencyModuleNames.AddRange(new string[] {
 			"Core", "CoreUObject",
 			"Engine",
+			"UMG", "Slate", "SlateCore", "InputCore",   // destination picker
 		});
 
 		// Header stubs

@@ -8,6 +8,8 @@ DECLARE_LOG_CATEGORY_EXTERN(LogPortalHub, Log, All)
 class AFGBuildablePortal;
 class AFGBuildablePortalBase;
 class AFGBuildablePortalSatellite;
+class AFGCharacterPlayer;
+class UFGUserSetting;
 struct FFGPortalLinkCandidate;
 
 /**
@@ -28,9 +30,25 @@ public:
 	/** Server only. Repairs links and mirrors the main's open state onto its extra satellites. */
 	static void SyncWorld(UWorld* world);
 
+	/** Every satellite linked to the main, its own exit included, powered ones first. */
+	static void GetLinkedSatellites(AFGBuildablePortal* main, TArray<AFGBuildablePortalSatellite*>& out);
+
+	/** Server only. Starts the vanilla portal trip to a picked satellite, past the picker. */
+	static void TeleportPlayer(AFGCharacterPlayer* player, AFGBuildablePortal* main, AFGBuildablePortalSatellite* satellite);
+
+	/** Server only. The unhooked StartPortal, with the trip time scaled by TravelTimeScale. */
+	static void StartTrip(AFGCharacterPlayer* player, AFGBuildablePortalBase* source, AFGBuildablePortalBase* destination);
+
+	/** Trip time as a fraction of vanilla, from the mod settings (UPortalHubGameInstanceModule keeps it current). */
+	static float TravelTimeScale;
+
 private:
 	static void HookFuel();
+	/** The main portal menu asking whether the "No Fuel Cost" rule is on (it then shows a label, not a warning). */
+	static bool IsMainPortalMenuAskingForNoFuel(const UFGUserSetting* setting, const UObject* worldContext);
 	static void HookLinking();
+	/** Intercepts walking into a main with several open satellites, to show the picker. */
+	static void HookTeleport();
 
 	/** Returns true when it handled the link itself and vanilla must not run. */
 	static bool HandleMakeLink(AFGBuildablePortalBase* self, AFGBuildablePortalBase* other);
