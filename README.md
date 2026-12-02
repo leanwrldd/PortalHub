@@ -1,6 +1,9 @@
 # Portal Hub
 
-A Satisfactory 1.2 mod (SML 3.12) that changes two things about portals:
+A Satisfactory 1.2 mod (SML 3.12) that changes how portals work.
+
+Get it from [ficsit.app](https://ficsit.app/mod/PortalHub) or through Satisfactory Mod Manager.
+
 
 - **One Main Portal, many Satellites.** Any number of Satellite Portals can link to the same
   Main Portal. Walking into a satellite takes you to its main.
@@ -34,11 +37,11 @@ main pointing back. Since a portal sends you to whatever it points at, they lead
 world subsystem opens and closes them along with the main and cleans up links when a portal is
 dismantled. See the comment block at the top of `Source/PortalHub/Private/PortalHub.cpp`.
 
-## Not tested yet
+## Removing the mod
 
-- Multiplayer and dedicated servers.
-- Removing the mod from a save that uses extra satellites. They keep pointing at their main.
-  Unlinking one in vanilla may also unlink the main's own satellite.
+Extra satellites in a save keep pointing at their main after the mod is removed. Unlinking
+one in vanilla may also unlink the main's own satellite, so unlink extra satellites before
+removing the mod.
 
 ## Building
 
